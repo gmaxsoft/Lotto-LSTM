@@ -1,0 +1,30 @@
+# Wirtualne środowisko
+venv/
+.venv/
+env/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+.eggs/
+dist/
+build/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Wygenerowane pliki
+loss.png
+*.h5
+*.keras
+
+# System
+.DS_Store
+Thumbs.db
