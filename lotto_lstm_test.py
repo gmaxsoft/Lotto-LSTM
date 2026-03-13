@@ -5,11 +5,13 @@ Wczytuje dane CSV, przygotowuje sekwencje i skalowanie dla różnych gier.
 
 from __future__ import annotations
 
+# Wyłączenie komunikatów TensorFlow (przed importem)
 import os
+os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"  # 0=wszystko, 1=INFO, 2=WARNING, 3=tylko błędy
+os.environ["TF_ENABLE_ONEDNN_OPTS"] = "0"  # wyłącza komunikat oneDNN
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
-from sklearn.preprocessing import MinMaxScaler
 from tensorflow import keras
 from tensorflow.keras import layers
 
@@ -49,6 +51,18 @@ def load_lotto_data(filepath: str, num_numbers: int) -> np.ndarray:
     return data.astype(np.float32)
 
 
+def encode_draws_to_multihot(draws: np.ndarray, max_value: int) -> np.ndarray:
+    """Konwertuje losowania (N, num_numbers) na multi-hot (N, max_value)."""
+    N = draws.shape[0]
+    multihot = np.zeros((N, max_value), dtype=np.float32)
+    for i in range(N):
+        for num in draws[i]:
+            idx = int(num) - 1  # liczby 1-based -> indeks 0-based
+            if 0 <= idx < max_value:
+                multihot[i, idx] = 1.0
+    return multihot
+
+
 def create_sequences(
     data: np.ndarray, window_size: int
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -68,31 +82,32 @@ def create_sequences(
 
 def preprocess_and_window(
     data: np.ndarray,
-    window_size: int = 50,
-) -> tuple[np.ndarray, np.ndarray, MinMaxScaler]:
+    window_size: int,
+    max_value: int,
+) -> tuple[np.ndarray, np.ndarray]:
     """
-    Skaluje dane (0-1) i tworzy sekwencje.
-    Zwraca: X, y, scaler
+    Konwertuje dane na multi-hot i tworzy sekwencje.
+    Zwraca: X (samples, window, max_value), y (samples, max_value)
     """
-    scaler = MinMaxScaler(feature_range=(0, 1))
-    data_scaled = scaler.fit_transform(data)
-
-    X, y = create_sequences(data_scaled, window_size)
-
-    return X, y, scaler
+    data_multihot = encode_draws_to_multihot(data, max_value)
+    X, y = create_sequences(data_multihot, window_size)
+    return X, y
 
 
-def build_model(num_outputs: int) -> keras.Model:
+def build_model(max_value: int) -> keras.Model:
     """
-    Buduje sieć LSTM do przewidywania wyników lotto.
-    num_outputs: liczba losowanych kul w grze (5, 6 lub 20)
+    Buduje sieć LSTM do przewidywania prawdopodobieństw dla wszystkich liczb (1-max_value).
+    Output: logity dla każdej możliwej liczby w zakresie gry.
     """
     model = keras.Sequential([
         layers.LSTM(100, return_sequences=True),
         layers.LSTM(50),
-        layers.Dense(num_outputs),
+        layers.Dense(max_value),  # logity dla każdej liczby 1..max_value
     ])
-    model.compile(optimizer="adam", loss="mse")
+    model.compile(
+        optimizer="adam",
+        loss=keras.losses.BinaryCrossentropy(from_logits=True),
+    )
     return model
 
 
@@ -121,7 +136,7 @@ def plot_loss_history(history: keras.callbacks.History, output_path: str = "loss
         ax.plot(epochs_range, history.history["val_loss"], "r--", label="Loss (walidacja)", linewidth=2)
 
     ax.set_xlabel("Epoka", fontsize=12)
-    ax.set_ylabel("Loss (MSE)", fontsize=12)
+    ax.set_ylabel("Loss", fontsize=12)
     ax.set_title("Krzywa uczenia modelu LSTM", fontsize=14)
     ax.legend(loc="upper right")
     ax.grid(True, alpha=0.3)
@@ -133,32 +148,62 @@ def plot_loss_history(history: keras.callbacks.History, output_path: str = "loss
     print(f"\n    Wykres zapisano do: {output_path}")
 
 
+def _softmax_with_temperature(logits: np.ndarray, temperature: float) -> np.ndarray:
+    """Softmax z parametrem temperature. Wyższa temp = bardziej zróżnicowane wyniki."""
+    logits = np.array(logits, dtype=np.float64)
+    logits = logits / max(temperature, 1e-8)
+    exp_logits = np.exp(logits - np.max(logits))
+    return exp_logits / exp_logits.sum()
+
+
+def _weighted_choice_unique(
+    probs: np.ndarray, k: int, temperature: float = 1.0
+) -> list[int]:
+    """
+    Wybiera k unikalnych liczb metodą ważonego losowania bez powtórzeń.
+    probs: prawdopodobieństwa dla liczb 1..len(probs)
+    temperature: >1 = więcej losowości, <1 = bardziej deterministyczne (top-k)
+    """
+    probs = _softmax_with_temperature(probs, temperature)
+    probs = np.maximum(probs, 1e-10)  # unikaj zer
+    numbers = list(range(1, len(probs) + 1))
+    chosen: list[int] = []
+
+    for _ in range(k):
+        if len(numbers) == 0:
+            break
+        probs_remaining = np.array([probs[i - 1] for i in numbers])
+        probs_remaining /= probs_remaining.sum()
+        idx = np.random.choice(len(numbers), p=probs_remaining)
+        chosen.append(numbers[idx])
+        numbers.pop(idx)
+
+    return sorted(chosen)
+
+
 def predict_and_display(
     model: keras.Model,
-    scaler: MinMaxScaler,
     data: np.ndarray,
     window_size: int,
+    max_value: int,
+    num_numbers: int,
+    temperature: float = 1.2,
 ) -> None:
     """
-    Po zakończeniu trenowania: pobiera ostatnie losowania, przepuszcza przez model,
-    wykonuje inverse_transform i wyświetla posortowane sugerowane liczby.
+    Prognoza: model zwraca prawdopodobieństwa dla wszystkich liczb.
+    Wybiera num_numbers unikalnych liczb (weighted random + temperature).
+    temperature: >1 = bardziej zróżnicowane, <1 = bliżej top-k.
     """
-    # Ostatnie window_size losowań (potrzebne do sekwencji wejściowej)
+    # Ostatnie losowania -> multi-hot
     last_draws = data[-window_size:]
-    last_draws_scaled = scaler.transform(last_draws)
+    last_multihot = encode_draws_to_multihot(last_draws, max_value)
+    X_pred = last_multihot.reshape(1, window_size, max_value)
 
-    # Kształt wejścia: (1, window_size, num_numbers)
-    X_pred = last_draws_scaled.reshape(1, window_size, -1)
+    # Logity modelu (max_value wartości)
+    logits = model.predict(X_pred, verbose=0)[0]
 
-    # Prognoza (wartości w skali 0-1)
-    prediction_scaled = model.predict(X_pred, verbose=0)
-
-    # Zamiana ułamków na konkretne liczby
-    prediction_numbers = scaler.inverse_transform(prediction_scaled)
-
-    # Zaokrąglenie do liczb całkowitych i posortowanie
-    suggested = np.round(prediction_numbers[0]).astype(int)
-    suggested = np.sort(suggested)
+    # Wybór unikalnych liczb z temperature
+    suggested = _weighted_choice_unique(logits, num_numbers, temperature)
 
     print("\n" + "-" * 30)
     print("  Sugerowane liczby:")
@@ -180,9 +225,37 @@ def show_menu() -> str:
     return input("Twój wybór: ").strip()
 
 
-def main():
-    window_size = 50  # liczba ostatnich losowań do przewidzenia kolejnego
+def ask_window_size(data_len: int, min_window: int = 10) -> int:
+    """Pyta użytkownika o rozmiar okna (liczba ostatnich losowań). Najnowsze są na końcu pliku."""
+    max_window = data_len - 1  # potrzeba co najmniej 1 próbki na cel
+    while True:
+        try:
+            prompt = f"Z ilu ostatnich losowań wybrać okno? ({min_window}-{max_window}, najnowsze na końcu): "
+            val = int(input(prompt).strip())
+            if min_window <= val <= max_window:
+                return val
+            print(f"    Podaj liczbę z zakresu {min_window}-{max_window}")
+        except ValueError:
+            print("    Podaj poprawną liczbę całkowitą")
 
+
+def ask_temperature(default: float = 1.2) -> float:
+    """Pyta o temperature (wyższa = więcej losowości). Enter = domyślna."""
+    try:
+        prompt = f"Temperature dla prognozy (Enter={default}, >1=zróżnicowane): "
+        s = input(prompt).strip()
+        if not s:
+            return default
+        val = float(s)
+        if 0.1 <= val <= 5.0:
+            return val
+        print(f"    Użyto domyślnej {default}")
+    except ValueError:
+        pass
+    return default
+
+
+def main():
     while True:
         choice = show_menu()
 
@@ -198,27 +271,46 @@ def main():
         print(f"\n>>> Wczytuję dane: {config['name']}")
 
         try:
-            # Wczytanie danych
+            # Wczytanie danych (najnowsze losowania na końcu pliku)
             data = load_lotto_data(config["file"], config["num_numbers"])
             print(f"    Wczytano {len(data)} losowań, każdy po {config['num_numbers']} liczb")
 
-            # Preprocessing i windowing
-            X, y, scaler = preprocess_and_window(data, window_size)
+            # Pytanie o rozmiar okna
+            window_size = ask_window_size(len(data))
 
-            print(f"\n    Kształt danych po przygotowaniu:")
-            print(f"    X (sekwencje wejściowe): {X.shape}")
-            print(f"      -> (próbki, okno={window_size} losowań, {config['num_numbers']} liczb)")
-            print(f"    y (cele do przewidzenia): {y.shape}")
-            print(f"      -> (próbki, {config['num_numbers']} liczb)")
+            # Preprocessing: multi-hot encoding (max_value liczb)
+            max_value = config["max_value"]
+            num_numbers = config["num_numbers"]
+            X, y = preprocess_and_window(data, window_size, max_value)
 
-            # Informacja o zakresie skalowania
-            print(f"\n    Skalowanie MinMax: 0-1 (oryginalnie 1-{config['max_value']})")
-            print(f"    Liczba próbek treningowych: {len(X)}")
+            print(f"\n    Kształt danych: X{X.shape}, y{y.shape}")
+            print(f"    Model przewiduje prawdopodobieństwa dla liczb 1-{max_value}")
+
+            # Budowanie i trening modelu
+            print("\n>>> Buduję i trenuję model LSTM...")
+            model = build_model(max_value)
+            history = train_model(model, X, y, epochs=50, batch_size=32)
+
+            # Wykres loss
+            plot_loss_history(history)
+
+            # Temperature dla prognozy
+            temperature = ask_temperature()
+
+            # Prognoza: unikalne liczby z temperature
+            predict_and_display(
+                model, data, window_size,
+                max_value=max_value,
+                num_numbers=num_numbers,
+                temperature=temperature,
+            )
 
         except FileNotFoundError:
             print(f"    BŁĄD: Nie znaleziono pliku {config['file']}")
         except Exception as e:
             print(f"    BŁĄD: {e}")
+            import traceback
+            traceback.print_exc()
 
         input("\nNaciśnij Enter, aby kontynuować...")
 

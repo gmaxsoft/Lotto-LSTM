@@ -10,7 +10,7 @@ Projekt wykorzystujący sieć neuronową LSTM do analizy historycznych wyników 
 
 ## Wymagania
 
-- Python 3.9+
+- **Python 3.9–3.12** (TensorFlow nie obsługuje jeszcze Python 3.14)
 - Zależności z pliku `requirements.txt`
 
 ## Instalacja
@@ -20,6 +20,11 @@ Projekt wykorzystujący sieć neuronową LSTM do analizy historycznych wyników 
 ```powershell
 python -m venv venv
 ```
+
+> **Uwaga:** Jeśli masz Python 3.14 i błąd „No matching distribution found for tensorflow”, użyj Pythona 3.11 lub 3.12:
+> ```powershell
+> py -3.12 -m venv venv
+> ```
 
 ### 2. Aktywacja venv
 
@@ -69,6 +74,12 @@ Skrypt oferuje menu wyboru gry. Po wyborze wczytuje dane, przygotowuje sekwencje
 - **Trening** – konfigurowalne `epochs` i `batch_size`
 - **Prognoza** – sugerowane liczby na podstawie ostatnich losowań
 - **Wykres loss** – `plot_loss_history()` zapisuje `loss.png` do oceny overfittingu
+
+## Rozwiązywanie problemów
+
+**Błąd:** `No matching distribution found for tensorflow`  
+**Przyczyna:** TensorFlow nie obsługuje Python 3.14.  
+**Rozwiązanie:** Zainstaluj Python 3.11 lub 3.12 i utwórz venv: `py -3.12 -m venv venv`
 
 ## Uwagi
 
